@@ -1,0 +1,113 @@
+name: Render short
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "Folder name inside shorts/"
+        default: "mountain-man"
+      max_frame:
+        description: "Test: render only this many frames (blank = full video)"
+        default: ""
+      frames_per_job:
+        description: "Frames per parallel job"
+        default: "150"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      total: ${{ steps.m.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env:
+          SLUG: ${{ inputs.slug }}
+          LIMIT: ${{ inputs.max_frame }}
+          PER: ${{ inputs.frames_per_job }}
+        run: |
+          TOTAL=$(grep -oP 'TOTAL = \K[0-9]+' shorts/$SLUG/web/story.js)
+          if [ -n "$LIMIT" ]; then TOTAL=$LIMIT; fi
+          echo "total=$TOTAL" >> $GITHUB_OUTPUT
+          M=$(TOTAL=$TOTAL PER=$PER node -e '
+            const t=+process.env.TOTAL, p=+process.env.PER, m=[];
+            for (let a=0;a<t;a+=p){ m.push({a:String(a).padStart(4,"0"), from:a, to:Math.min(a+p,t)-1}); }
+            console.log(JSON.stringify({include:m}));')
+          echo "matrix=$M" >> $GITHUB_OUTPUT
+          echo "$M"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install engine
+        working-directory: shorts/${{ inputs.slug }}
+        run: |
+          (cd web && npm i three@0.160.0 --no-audit --no-fund && cat toonbase.js cast.js > toon.js)
+          npm i playwright --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Render frames
+        working-directory: shorts/${{ inputs.slug }}
+        run: |
+          for i in 1 2 3; do
+            RESUME=1 node render.mjs frames "${{ matrix.from }}-${{ matrix.to }}" && break
+          done
+      - name: Encode chunk
+        working-directory: shorts/${{ inputs.slug }}
+        run: |
+          N=$(( ${{ matrix.to }} - ${{ matrix.from }} + 1 ))
+          ffmpeg -y -v error -framerate 30 -start_number ${{ matrix.from }} -i frames/f%04d.jpg -frames:v $N \
+            -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.a }}
+          path: shorts/${{ inputs.slug }}/chunk.mp4
+          retention-days: 1
+
+  finish:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Join chunks and add sound
+        env:
+          SLUG: ${{ inputs.slug }}
+          LIMIT: ${{ inputs.max_frame }}
+        run: |
+          sudo apt-get install -y ffmpeg > /dev/null
+          pip install numpy scipy pillow > /dev/null
+          mkdir -p out
+          for d in $(ls -d chunks/chunk-* | sort); do echo "file '$PWD/$d/chunk.mp4'"; done > list.txt
+          cat list.txt
+          if [ -z "$LIMIT" ] && [ -f shorts/$SLUG/voice.mp3 ]; then
+            cd shorts/$SLUG/audio
+            python3 audio.py ../voice.mp3 .
+            python3 mix.py ../voice.mp3 music.wav sfx.wav mix.wav
+            mkdir -p ../out && python3 finish_audio.py mix.wav ../out/final_audio.wav
+            cd ../../..
+            ffmpeg -y -v error -f concat -safe 0 -i list.txt -i shorts/$SLUG/out/final_audio.wav \
+              -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 256k -ar 48000 -movflags +faststart -shortest out/short.mp4
+          else
+            echo "No voice.mp3 (or test mode): video only"
+            ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy -movflags +faststart out/short.mp4
+          fi
+          ffprobe -v error -show_entries format=duration -of default=nw=1 out/short.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: short-final
+          path: out/short.mp4
