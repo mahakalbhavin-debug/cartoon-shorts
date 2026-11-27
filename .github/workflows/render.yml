@@ -54,6 +54,7 @@ jobs:
           (cd web && npm i three@0.160.0 --no-audit --no-fund && cat toonbase.js cast.js > toon.js)
           npm i playwright --no-audit --no-fund
           npx playwright install --with-deps chromium
+          sudo apt-get install -y ffmpeg
       - name: Render frames
         working-directory: shorts/${{ inputs.slug }}
         run: |
